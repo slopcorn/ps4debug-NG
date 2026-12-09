@@ -117,6 +117,11 @@ int sys_kern_rw(struct thread *td, struct sys_kern_rw_args *uap);
 #define SYS_KERN_CMD_VM_MAP          0x100
 #define SYS_KERN_CMD_RDMSR           0x101
 #define SYS_KERN_CMD_HOOK_TRAP_FATAL 0x102
+#define SYS_KERN_CMD_TRACE_ADD       0x103
+#define SYS_KERN_CMD_TRACE_DEL       0x104
+#define SYS_KERN_CMD_TRACE_LIST      0x105
+#define SYS_KERN_CMD_TRACE_READ      0x106
+#define SYS_KERN_CMD_TRACE_CLEAR     0x107
 
 struct kern_vm_map_entry {
     char name[32];

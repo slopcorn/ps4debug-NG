@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "hooks.h"
+#include "ktrace.h"
 #include "../../syscalls.h"
 
 inline void write_jmp(uint64_t address, uint64_t destination) {
@@ -597,6 +598,21 @@ int sys_console_cmd(struct thread *td, struct sys_console_cmd_args *uap) {
             break;
         case SYS_KERN_CMD_HOOK_TRAP_FATAL:
             r = sys_kern_trap_fatal_handle((struct sys_kern_trap_fatal_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_TRACE_ADD:
+            r = sys_kern_trace_add_handle((struct sys_kern_trace_add_args *)uap->data, g_trap_fatal_site);
+            break;
+        case SYS_KERN_CMD_TRACE_DEL:
+            r = sys_kern_trace_del_handle((struct sys_kern_trace_del_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_TRACE_LIST:
+            r = sys_kern_trace_list_handle((struct sys_kern_trace_list_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_TRACE_READ:
+            r = sys_kern_trace_read_handle((struct sys_kern_trace_read_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_TRACE_CLEAR:
+            r = sys_kern_trace_clear_handle();
             break;
         default:
             r = 1;
