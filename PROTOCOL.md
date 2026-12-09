@@ -14,7 +14,7 @@ citations. Nothing is summarized from external documentation.
 | Symbol              | Value                                | Source                     |
 |---------------------|--------------------------------------|----------------------------|
 | `PACKET_VERSION`    | `"1.3"`                              | protocol.h:12              |
-| `PACKET_BRANDING`   | `"ps4debug-NG by Pharaoh2k v1.3.4<NUL>1.2"` | protocol.h:13 (built from `version.h`; + capability level, see 2.1) |
+| `PACKET_BRANDING`   | `"ps4debug-NG by Pharaoh2k v1.3.4<NUL>1.3"` | protocol.h:14 (built from `version.h`; + capability level, see 2.1) |
 | `PACKET_MAGIC`      | `0xFFAABBCC`                         | protocol.h:14              |
 | `BROADCAST_MAGIC`   | `0xFFFFAAAA`                         | server.h:19                |
 
@@ -245,13 +245,14 @@ All five are handled inline in `cmd_handler` (server.c:52-71).
 - **Request body:** none.
 - **Response:** `uint32_t length`, then `length` bytes: the human branding string
   (`PACKET_BRANDING`, e.g. `"ps4debug-NG by Pharaoh2k v1.3.4"`), a single `NUL`, then a
-  **capability level** string (`"1.2"`), with no trailing NUL.
+  **capability level** string (`"1.3"`), with no trailing NUL.
 - **Capability level:** C-string clients read up to the first `NUL` and see only
   the unchanged brand; capability-aware clients read past the `NUL` to get the
   level and gate features on it. Capability `1.0` introduced `0xBDAACC04` bulk
   write; `1.1` guarantees content-verified process writes and truthful terminal
   status; `1.2` adds the optional `debug_port` field of `CMD_DEBUG_ATTACH`
-  (custom interrupt-channel port, §1.9). Built from
+  (custom interrupt-channel port, §1.9); `1.3` adds extended kernel-space
+  inspection/disassembly/AOB/trap_fatal commands (§2.4). Built from
   `PACKET_BRANDING "\0" PACKET_CAPABILITY_LEVEL` in `server.c`
   (`PACKET_CAPABILITY_LEVEL` lives in `capability.h`) - the literals are split
   so `\0` is a NUL byte, not an octal escape. The capability level is
@@ -757,25 +758,76 @@ pattern (like `CMD_DEBUG_SETREGS`).
 
 ---
 
-### 2.4 Kernel R/W commands (`0xBDCCxxxx`) - dispatched by `kern_handle` (console.c:60-67)
+### 2.4 Kernel commands (`0xBDCCxxxx`) - dispatched by `kern_handle` (kern.c)
 
-#### `CMD_KERN_BASE = 0xBDCC0001` (console.c:7-13)
+#### `CMD_KERN_BASE = 0xBDCC0001`
 - **Request body:** none.
 - **Response:** `CMD_SUCCESS`, `uint64_t` kernel base.
 - **Kernel path:** `sys_kern_base()`.
 
-#### `CMD_KERN_READ = 0xBDCC0002` (console.c:16-35)
+#### `CMD_KERN_READ = 0xBDCC0002`
 - **Request body:** `struct cmd_kern_read_packet` (12 bytes, `{address, length}`).
-- **Response:** `CMD_SUCCESS`, then `length` bytes of kernel memory.
+- **Response:** `CMD_SUCCESS`, then `length` bytes of kernel memory streamed in 64 KiB chunks; or `CMD_ERROR` if the range is non-canonical, overflows, or contains an unmapped page (verified via page-table walk).
 - **Kernel path:** `sys_kern_rw(..., write=0)`.
 
-#### `CMD_KERN_WRITE = 0xBDCC0003` (console.c:38-57)
+#### `CMD_KERN_WRITE = 0xBDCC0003`
 - **Request body:** `struct cmd_kern_write_packet` (12 bytes, `{address, length}`).
 - **Trailing data:** `length` bytes to write.
-- **Response pattern** (unique - note the **two** status messages):
-  1. `CMD_SUCCESS` sent *before* the server receives the write payload (console.c:51).
-  2. `CMD_SUCCESS` sent *after* the write completes (console.c:54).
+- **Response pattern** (two status messages on valid range; single `CMD_ERROR` if range fails PTE validation):
+  1. `CMD_SUCCESS` sent *before* the server receives the write payload (streamed in 64 KiB chunks).
+  2. `CMD_SUCCESS` sent *after* the write completes.
 - **Kernel path:** `sys_kern_rw(..., write=1)` - internally toggles CR0.WP around `memcpy`.
+
+#### `CMD_KERN_VM_MAP = 0xBDCC0004` (capability `1.3+`, Frame4-compatible)
+- **Request body:** none.
+- **Response:** `CMD_SUCCESS`, `uint32_t count`, then `count × 58` bytes of `struct kern_vm_map_entry` (`{char name[32]; uint64_t start, end, offset; uint16_t prot;}`).
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_VM_MAP, ...)` via syscall 262 (`PS4DEBUG_SYS_CONSOLE_CMD`), traversing `*kernel_map` safely into a temporary kernel buffer before copying to userland.
+
+#### `CMD_KERN_RDMSR = 0xBDCC0005` (capability `1.3+`, Frame4-compatible)
+- **Request body:** `struct cmd_kern_rdmsr_packet` (4 bytes, `{uint32_t reg}`).
+- **Response:** `CMD_SUCCESS`, `uint64_t msr_value`.
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_RDMSR, ...)` executing `rdmsr`. Note: reading an unimplemented MSR triggers `#GP` in Ring-0.
+
+#### `CMD_KERN_PHYS_READ = 0xBDCC0006` (capability `1.3+`, Frame4-compatible)
+- **Request body:** `struct cmd_kern_phys_read_packet` (12 bytes, `{uint64_t address; uint32_t length}`).
+- **Response:** `CMD_SUCCESS`, then `length` bytes streamed in 64 KiB chunks, or `CMD_ERROR` if DMAP discovery failed or any physical page in `[address, address + length)` is not mapped in DMAP.
+- **Kernel path:** resolves `dmap + address` via page-table walk (`kern_ptwalk_phys_to_dmap`) and streams via `sys_kern_rw(..., write=0)`.
+- **DMAP coverage note:** the DMAP is an identity map with a randomized 4 GiB-aligned base. On FW 9.00 the kernel-image physical reservation `[kbase_phys, kbase_phys + 0xE00000)` (first kernel ELF `PT_LOAD` rounded up to 2 MiB) is **not** present in the DMAP, so reads of those physical pages return `CMD_ERROR` even though they are valid RAM. Use `CMD_KERN_READ` with the kernel virtual address (`kbase + offset`) to inspect the kernel image. Normal RAM pages are readable.
+
+#### `CMD_KERN_PHYS_WRITE = 0xBDCC0007` (capability `1.3+`, Frame4-compatible)
+- **Request body:** `struct cmd_kern_phys_write_packet` (12 bytes, `{uint64_t address; uint32_t length}`).
+- **Trailing data:** `length` bytes to write into DMAP-mapped physical RAM.
+- **Response pattern:** validates DMAP mapping first (`CMD_ERROR` on failure), then `CMD_SUCCESS` → receive & write in 64 KiB chunks via `sys_kern_rw(..., write=1)` → `CMD_SUCCESS`.
+- **DMAP coverage note:** same limitation as `CMD_KERN_PHYS_READ`; writes to the kernel-image physical reservation (a DMAP hole on FW 9.00) return `CMD_ERROR`.
+
+#### `CMD_KERN_VTOP = 0xBDCC0008` (capability `1.3+`)
+- **Request body:** `struct cmd_kern_vtop_packet` (12 bytes, `{uint32_t pid; uint64_t address}`).
+  - `pid == 0` probes a kernel virtual address; `pid > 0` probes a userland process virtual address.
+- **Response:** `CMD_SUCCESS`, `struct cmd_kern_vtop_response` (24 bytes, `{uint64_t phys_address; uint64_t page_size; uint64_t pte}`), or `CMD_ERROR` if unmapped.
+
+#### `CMD_KERN_DISASM_REGION = 0xBDCC0020` (capability `1.3+`)
+- **Request body:** `struct cmd_kern_disasm_packet` (16 bytes, `{uint64_t address; uint32_t length; uint32_t max_entries}`).
+- **Response:** `CMD_SUCCESS`, stream of 32-byte `struct disasm_instr_entry` records (identical layout to `CMD_PROC_DISASM_REGION`, with `rip_rel_target` also populated for relative `CALL`/`JMP`/`Jcc` targets), terminated by a 32-byte `0xFF` sentinel.
+
+#### `CMD_KERN_EXTRACT_CODE_XREFS = 0xBDCC0021` (capability `1.3+`)
+- **Request body:** `struct cmd_kern_disasm_packet` (16 bytes, `{uint64_t address; uint32_t length; uint32_t max_entries}`).
+- **Response:** `CMD_SUCCESS`, stream of `uint64_t` targets resolved from both RIP-relative memory operands and relative branch/call immediates, terminated by `0xFFFFFFFFFFFFFFFF`.
+
+#### `CMD_KERN_FIND_XREFS_TO = 0xBDCC0022` (capability `1.3+`)
+- **Request body:** `struct cmd_kern_xrefs_to_packet` (20 bytes, `{uint64_t scan_address; uint32_t scan_length; uint64_t target_address}`).
+- **Response:** `CMD_SUCCESS`, stream of `uint64_t` instruction addresses referencing `target_address` (both RIP-relative memory and relative `CALL`/`JMP`/`Jcc`), terminated by `0xFFFFFFFFFFFFFFFF`.
+
+#### `CMD_KERN_SCAN_AOB = 0xBDCC0023` (capability `1.3+`)
+- **Request body:** `struct cmd_kern_scan_aob_packet` (18 bytes, `{uint64_t address; uint32_t length; uint8_t max_matches; uint8_t stop_flag; uint32_t pattern_length}`).
+  - `max_matches` follows `CMD_PROC_SCAN_AOB` / `aob_merge` semantics: it is the **1-based target occurrence index** (`1` returns the 1st match; if total matches `< max_matches`, returns `0`).
+  - `stop_flag == 1` enforces uniqueness: if total matches `>= max_matches + 1`, the result is invalidated and `0` is returned. Use `max_matches=1, stop_flag=1` to locate a unique signature.
+- **Handshake & Response:** mirrors `CMD_PROC_SCAN_AOB` (`CMD_SUCCESS` → recv `pattern` + `mask` → `CMD_SUCCESS` → send `uint64_t match_addr` → `CMD_SUCCESS`). Safely skips unmapped 4 KiB holes within the scan range without panicking.
+
+#### `CMD_KERN_TRAP_FATAL_HOOK = 0xBDCC0024` (capability `1.3+`)
+- **Request body (optional):** `struct cmd_kern_trap_fatal_packet` (12 bytes, `{uint64_t hook_addr; uint32_t flags}`).
+  - `flags == 0` (or empty body): query current `hook_trap_fatal` installation status.
+  - `flags & 1`: install `hook_trap_fatal` at `hook_addr` (validated within `[kbase + 0x1000, kbase + 0x2000000)`), or at the verified built-in firmware offset if `hook_addr == 0`.
+- **Response:** `CMD_SUCCESS`, `struct cmd_kern_trap_fatal_response` (20 bytes, `{uint32_t installed; uint64_t active_addr; uint64_t handler_addr}`), or `CMD_ERROR`.
 
 ---
 
@@ -937,6 +989,16 @@ clients cannot invoke it directly.
 | `0xBDCC0001` | `CMD_KERN_BASE`                  | `kern_base_handle`              |       |
 | `0xBDCC0002` | `CMD_KERN_READ`                  | `kern_read_handle`              |       |
 | `0xBDCC0003` | `CMD_KERN_WRITE`                 | `kern_write_handle`             |       |
+| `0xBDCC0004` | `CMD_KERN_VM_MAP`                | `kern_vm_map_handle`            |       |
+| `0xBDCC0005` | `CMD_KERN_RDMSR`                 | `kern_rdmsr_handle`             |       |
+| `0xBDCC0006` | `CMD_KERN_PHYS_READ`             | `kern_phys_read_handle`         |       |
+| `0xBDCC0007` | `CMD_KERN_PHYS_WRITE`            | `kern_phys_write_handle`        |       |
+| `0xBDCC0008` | `CMD_KERN_VTOP`                  | `kern_vtop_handle`              |       |
+| `0xBDCC0020` | `CMD_KERN_DISASM_REGION`         | `kern_disasm_region_handle`     |       |
+| `0xBDCC0021` | `CMD_KERN_EXTRACT_CODE_XREFS`    | `kern_extract_code_xrefs_handle`|       |
+| `0xBDCC0022` | `CMD_KERN_FIND_XREFS_TO`         | `kern_find_xrefs_to_handle`     |       |
+| `0xBDCC0023` | `CMD_KERN_SCAN_AOB`              | `kern_scan_aob_handle`          |       |
+| `0xBDCC0024` | `CMD_KERN_TRAP_FATAL_HOOK`       | `kern_trap_fatal_hook_handle`   |       |
 | `0xBDDD0001` | `CMD_CONSOLE_REBOOT`             | `console_reboot_handle`         |       |
 | `0xBDDD0002` | `CMD_CONSOLE_END`                | inline (debug.c:133)            |       |
 | `0xBDDD0003` | `CMD_CONSOLE_PRINT`              | `console_print_handle`          |       |

@@ -10,7 +10,7 @@ ROOT	:=	$(abspath $(CURDIR)/../..)
 INCS	:=	-iquote $(ROOT)/debugger/include -iquote $(ROOT)
 CFLAGS	:=	-O2 -std=c11 -Wall -Wextra -Werror $(INCS)
 
-TESTS	:=	test_debug_port test_capability test_attach_wait test_attach_session
+TESTS	:=	test_debug_port test_capability test_attach_wait test_attach_session test_kern_ptwalk test_kern_disasm_aob
 
 .PHONY: all clean
 
@@ -26,6 +26,17 @@ test_capability: test_capability.c $(ROOT)/debugger/include/capability.h $(ROOT)
 test_attach_wait: test_attach_wait.c $(ROOT)/debugger/include/attach_wait.h
 	$(HOSTCC) $(CFLAGS) -o $@ $<
 
+test_kern_ptwalk: test_kern_ptwalk.c $(ROOT)/debugger/include/kern_ptwalk_logic.h
+	$(HOSTCC) $(CFLAGS) -o $@ $<
+
+ZYDIS_C := $(ROOT)/debugger/third_party/zydis/Zydis.c
+ZYDIS_H := $(ROOT)/debugger/third_party/zydis/Zydis.h
+zydis_host.o: $(ZYDIS_C) $(ZYDIS_H)
+	$(HOSTCC) -O2 -std=c11 -I$(ROOT)/debugger/third_party/zydis -DZYAN_NO_LIBC -DNDEBUG -w -c -o $@ $(ZYDIS_C)
+
+test_kern_disasm_aob: test_kern_disasm_aob.c $(ROOT)/debugger/include/disasm_util.h $(ROOT)/debugger/include/aob_scan.h zydis_host.o
+	$(HOSTCC) $(CFLAGS) -I$(ROOT)/debugger/third_party/zydis -DZYAN_NO_LIBC -DNDEBUG -o $@ $< zydis_host.o
+
 # Builds the real debug.c against the libPS4 headers, with a fake kernel.
 # The -Wno-* flags only cover warnings that debug.c and the SDK headers
 # already produce on the host.
@@ -38,4 +49,4 @@ test_attach_session: test_attach_session.c $(ROOT)/debugger/source/debug.c $(ROO
 	$(HOSTCC) $(SESSION_CFLAGS) -o $@ $<
 
 clean:
-	rm -f $(TESTS)
+	rm -f $(TESTS) zydis_host.o

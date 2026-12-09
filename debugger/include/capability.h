@@ -8,9 +8,14 @@
 //   1.0 - 0xBDAACC04 bulk write
 //   1.1 - content-verified process writes, truthful terminal status
 //   1.2 - CMD_DEBUG_ATTACH accepts an optional debug_port (see debug_port.h)
-#define PACKET_CAPABILITY_LEVEL "1.2"
+//   1.3 - extended kernel inspection, safe PTE-validated kern R/W, DMAP phys R/W,
+//         VA->PA probe, kernel Zydis disasm/xrefs, kernel AOB scan, trap_fatal hook
+#define PACKET_CAPABILITY_LEVEL "1.3"
 
 // Minimum level at which clients may send the 12-byte CMD_DEBUG_ATTACH body.
 #define CAPABILITY_DEBUG_ATTACH_PORT "1.2"
+
+// Minimum level advertising the extended 0xBDCCxxxx kernel commands.
+#define CAPABILITY_KERN_EXTENDED "1.3"
 
 #endif

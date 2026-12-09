@@ -41,6 +41,12 @@ static int supports_attach_port(const char *level, size_t len) {
     return have >= 0 && have >= need;
 }
 
+static int supports_kern_extended(const char *level, size_t len) {
+    int have = level_value(level, len);
+    int need = level_value(CAPABILITY_KERN_EXTENDED, strlen(CAPABILITY_KERN_EXTENDED));
+    return have >= 0 && have >= need;
+}
+
 static char *read_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -55,9 +61,10 @@ static char *read_file(const char *path) {
 }
 
 int main(void) {
-    // The advertised level is 1.2 and the feature gate is 1.2.
-    CHECK(strcmp(PACKET_CAPABILITY_LEVEL, "1.2") == 0);
+    // The advertised level is 1.3; attach port gate is 1.2; extended kernel gate is 1.3.
+    CHECK(strcmp(PACKET_CAPABILITY_LEVEL, "1.3") == 0);
     CHECK(strcmp(CAPABILITY_DEBUG_ATTACH_PORT, "1.2") == 0);
+    CHECK(strcmp(CAPABILITY_KERN_EXTENDED, "1.3") == 0);
 
     // Wire layout: C-string clients still see only the unchanged brand.
     size_t len = sizeof(brand) - 1;
@@ -65,17 +72,25 @@ int main(void) {
     CHECK(brand[strlen(TEST_BRANDING)] == '\0');
     const char *level = brand + strlen(TEST_BRANDING) + 1;
     size_t level_len = len - strlen(TEST_BRANDING) - 1;
-    CHECK(level_len == 3 && memcmp(level, "1.2", 3) == 0);
+    CHECK(level_len == 3 && memcmp(level, "1.3", 3) == 0);
     CHECK(brand[len - 1] != '\0'); // no trailing NUL on the wire
 
-    // Feature gating: 1.2+ supports the attach port, older levels do not.
+    // Feature gating: 1.2+ supports attach port; 1.3+ supports extended kernel commands.
     CHECK(supports_attach_port(level, level_len));
+    CHECK(supports_attach_port("1.2", 3));
     CHECK(supports_attach_port("1.10", 4));
     CHECK(supports_attach_port("2.0", 3));
     CHECK(!supports_attach_port("1.1", 3));
     CHECK(!supports_attach_port("1.0", 3));
     CHECK(!supports_attach_port("", 0));   // pre-capability servers send no level
     CHECK(!supports_attach_port("1", 1));
+
+    CHECK(supports_kern_extended(level, level_len));
+    CHECK(supports_kern_extended("1.10", 4));
+    CHECK(supports_kern_extended("2.0", 3));
+    CHECK(!supports_kern_extended("1.2", 3));
+    CHECK(!supports_kern_extended("1.1", 3));
+    CHECK(!supports_kern_extended("", 0));
 
     // server.c must build the CMD_BRANDING reply from the shared macro.
     char *src = read_file(SERVER_C_PATH);
