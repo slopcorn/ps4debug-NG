@@ -5,6 +5,7 @@
 
 #include <ps4.h>
 #include <stdarg.h>
+#include "kern_trace_logic.h"
 
 void prefault(void *address, size_t size);
 void *net_alloc_buffer(size_t size);
@@ -92,6 +93,11 @@ int sys_kern_rw(uint64_t address, void *data, uint64_t length, uint64_t write);
 #define SYS_KERN_CMD_VM_MAP          0x100
 #define SYS_KERN_CMD_RDMSR           0x101
 #define SYS_KERN_CMD_HOOK_TRAP_FATAL 0x102
+#define SYS_KERN_CMD_TRACE_ADD       0x103
+#define SYS_KERN_CMD_TRACE_DEL       0x104
+#define SYS_KERN_CMD_TRACE_LIST      0x105
+#define SYS_KERN_CMD_TRACE_READ      0x106
+#define SYS_KERN_CMD_TRACE_CLEAR     0x107
 
 struct kern_vm_map_entry {
     char name[32];
@@ -117,6 +123,47 @@ struct sys_kern_trap_fatal_args {
     uint32_t installed;
     uint64_t active_addr;
     uint64_t handler_addr;
+} __attribute__((packed));
+
+struct sys_kern_trace_add_args {
+    uint64_t target_addr;
+    uint32_t stolen_len;
+    uint32_t err_code;
+    uint32_t hook_id;
+    uint32_t reserved;
+    uint64_t tramp_addr;
+    uint8_t  orig_bytes[KTRACE_MAX_STOLEN];
+} __attribute__((packed));
+
+struct sys_kern_trace_del_args {
+    uint32_t hook_id;
+    uint32_t err_code;
+} __attribute__((packed));
+
+struct kern_trace_slot_info {
+    uint32_t hook_id;
+    uint32_t state;
+    uint32_t stolen_len;
+    uint32_t in_flight;
+    uint64_t target_addr;
+    uint64_t tramp_addr;
+    uint64_t hit_count;
+} __attribute__((packed));
+
+struct sys_kern_trace_list_args {
+    struct kern_trace_slot_info *entries;
+    uint32_t max_entries;
+    uint32_t count;
+} __attribute__((packed));
+
+struct sys_kern_trace_read_args {
+    struct ktrace_event *events;
+    uint32_t max_events;
+    uint32_t count;
+    uint32_t ring_capacity;
+    uint32_t reserved;
+    uint64_t write_seq;
+    uint64_t dropped;
 } __attribute__((packed));
 
 int sys_console_cmd(uint64_t cmd, void *data);

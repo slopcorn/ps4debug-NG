@@ -4,6 +4,8 @@
 #include "kdbg.h"
 #include "proc_ptwalk.h"
 #include "kern_ptwalk_logic.h"
+#include "kern_trace_logic.h"
+#include "kern_trace_zydis.h"
 #include "Zydis.h"
 #include "disasm_util.h"
 #include "aob_scan.h"
@@ -692,6 +694,186 @@ int kern_trap_fatal_hook_handle(int fd, struct cmd_packet *packet) {
     return 0;
 }
 
+#define KERN_TRACE_TEXT_WINDOW 0x2000000ULL
+
+int kern_trace_add_handle(int fd, struct cmd_packet *packet) {
+    struct cmd_kern_trace_add_packet *tp = (struct cmd_kern_trace_add_packet *)packet->data;
+    if (!tp || packet->datalen < CMD_KERN_TRACE_ADD_PACKET_SIZE) {
+        net_send_int32(fd, CMD_DATA_NULL);
+        return 0;
+    }
+
+    uint64_t target = tp->target_addr;
+    int dry_run = (tp->flags & CMD_KERN_TRACE_FLAG_DRY_RUN) != 0;
+
+    struct cmd_kern_trace_add_response resp;
+    memset(&resp, 0, sizeof(resp));
+
+    uint64_t kbase = 0;
+    sys_kern_base(&kbase);
+
+    enum ktrace_err err = KTRACE_OK;
+    uint32_t stolen_len = 0;
+    uint8_t probe_buf[KTRACE_PROBE_READ_LEN];
+
+    if ((target & 0xFULL) != 0) {
+        err = KTRACE_ERR_UNALIGNED;
+    } else if (!kbase ||
+               target < kbase + 0x1000ULL ||
+               target + KTRACE_PROBE_READ_LEN > kbase + KERN_TRACE_TEXT_WINDOW ||
+               !kern_range_safe(target, KTRACE_PROBE_READ_LEN)) {
+        err = KTRACE_ERR_INVALID_ADDR;
+    } else {
+        memset(probe_buf, 0, sizeof(probe_buf));
+        sys_kern_rw(target, probe_buf, KTRACE_PROBE_READ_LEN, 0);
+        err = ktrace_validate_prologue(target, probe_buf, KTRACE_PROBE_READ_LEN, &stolen_len);
+    }
+
+    if (dry_run) {
+        resp.err_code   = (uint32_t)err;
+        resp.stolen_len = stolen_len;
+        net_send_int32(fd, CMD_SUCCESS);
+        net_send_all(fd, &resp, CMD_KERN_TRACE_ADD_RESPONSE_SIZE);
+        return 0;
+    }
+
+    if (err != KTRACE_OK) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    struct sys_kern_trace_add_args args;
+    memset(&args, 0, sizeof(args));
+    args.target_addr = target;
+    args.stolen_len  = stolen_len;
+    memcpy(args.orig_bytes, probe_buf, stolen_len);
+
+    if (sys_kern_cmd(SYS_KERN_CMD_TRACE_ADD, &args) != 0) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    resp.err_code   = args.err_code;
+    resp.hook_id    = args.hook_id;
+    resp.stolen_len = stolen_len;
+    resp.tramp_addr = args.tramp_addr;
+
+    net_send_int32(fd, CMD_SUCCESS);
+    net_send_all(fd, &resp, CMD_KERN_TRACE_ADD_RESPONSE_SIZE);
+    return 0;
+}
+
+int kern_trace_del_handle(int fd, struct cmd_packet *packet) {
+    struct sys_kern_trace_del_args args;
+    memset(&args, 0, sizeof(args));
+
+    if (packet->data && packet->datalen >= CMD_KERN_TRACE_DEL_PACKET_SIZE) {
+        struct cmd_kern_trace_del_packet *dp = (struct cmd_kern_trace_del_packet *)packet->data;
+        args.hook_id = dp->hook_id;
+    }
+
+    if (sys_kern_cmd(SYS_KERN_CMD_TRACE_DEL, &args) != 0) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    return 0;
+}
+
+int kern_trace_list_handle(int fd, struct cmd_packet *packet) {
+    (void)packet;
+
+    uint32_t alloc_size = KTRACE_MAX_SLOTS * (uint32_t)sizeof(struct kern_trace_slot_info);
+    struct kern_trace_slot_info *entries = (struct kern_trace_slot_info *)net_alloc_buffer(alloc_size);
+    if (!entries) {
+        net_send_int32(fd, CMD_DATA_NULL);
+        return 1;
+    }
+
+    struct sys_kern_trace_list_args args;
+    memset(&args, 0, sizeof(args));
+    args.entries     = entries;
+    args.max_entries = KTRACE_MAX_SLOTS;
+
+    if (sys_kern_cmd(SYS_KERN_CMD_TRACE_LIST, &args) != 0) {
+        free(entries);
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    uint32_t count = args.count;
+    if (count > KTRACE_MAX_SLOTS) {
+        count = KTRACE_MAX_SLOTS;
+    }
+
+    net_send_int32(fd, CMD_SUCCESS);
+    net_send_all(fd, &count, sizeof(count));
+    if (count > 0) {
+        net_send_all(fd, entries, (int)(count * sizeof(struct kern_trace_slot_info)));
+    }
+
+    free(entries);
+    return 0;
+}
+
+int kern_trace_read_handle(int fd, struct cmd_packet *packet) {
+    uint32_t max_events = 64u;
+    if (packet->data && packet->datalen >= CMD_KERN_TRACE_READ_PACKET_SIZE) {
+        struct cmd_kern_trace_read_packet *rp = (struct cmd_kern_trace_read_packet *)packet->data;
+        max_events = rp->max_events;
+    }
+    if (max_events > KTRACE_MAX_READ_BATCH) {
+        max_events = KTRACE_MAX_READ_BATCH;
+    }
+
+    struct ktrace_event *events = NULL;
+    if (max_events > 0) {
+        uint32_t bytes = max_events * (uint32_t)sizeof(struct ktrace_event);
+        events = (struct ktrace_event *)net_alloc_buffer(bytes);
+        if (!events) {
+            net_send_int32(fd, CMD_DATA_NULL);
+            return 1;
+        }
+    }
+
+    struct sys_kern_trace_read_args args;
+    memset(&args, 0, sizeof(args));
+    args.events     = events;
+    args.max_events = max_events;
+
+    if (sys_kern_cmd(SYS_KERN_CMD_TRACE_READ, &args) != 0) {
+        if (events) free(events);
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+
+    struct cmd_kern_trace_read_hdr hdr;
+    hdr.count         = args.count;
+    hdr.ring_capacity = args.ring_capacity;
+    hdr.write_seq     = args.write_seq;
+    hdr.dropped       = args.dropped;
+
+    net_send_int32(fd, CMD_SUCCESS);
+    net_send_all(fd, &hdr, CMD_KERN_TRACE_READ_HDR_SIZE);
+    if (args.count > 0 && events) {
+        net_send_all(fd, events, (int)(args.count * sizeof(struct ktrace_event)));
+    }
+
+    if (events) free(events);
+    return 0;
+}
+
+int kern_trace_clear_handle(int fd, struct cmd_packet *packet) {
+    (void)packet;
+    if (sys_kern_cmd(SYS_KERN_CMD_TRACE_CLEAR, NULL) != 0) {
+        net_send_int32(fd, CMD_ERROR);
+        return 0;
+    }
+    net_send_int32(fd, CMD_SUCCESS);
+    return 0;
+}
+
 int kern_handle(int fd, struct cmd_packet *packet) {
     switch (packet->cmd) {
         case CMD_KERN_BASE:               return kern_base_handle(fd, packet);
@@ -707,6 +889,11 @@ int kern_handle(int fd, struct cmd_packet *packet) {
         case CMD_KERN_FIND_XREFS_TO:      return kern_find_xrefs_to_handle(fd, packet);
         case CMD_KERN_SCAN_AOB:           return kern_scan_aob_handle(fd, packet);
         case CMD_KERN_TRAP_FATAL_HOOK:    return kern_trap_fatal_hook_handle(fd, packet);
+        case CMD_KERN_TRACE_ADD:          return kern_trace_add_handle(fd, packet);
+        case CMD_KERN_TRACE_DEL:          return kern_trace_del_handle(fd, packet);
+        case CMD_KERN_TRACE_LIST:         return kern_trace_list_handle(fd, packet);
+        case CMD_KERN_TRACE_READ:         return kern_trace_read_handle(fd, packet);
+        case CMD_KERN_TRACE_CLEAR:        return kern_trace_clear_handle(fd, packet);
     }
     return 1;
 }

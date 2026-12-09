@@ -81,6 +81,11 @@
 #define CMD_KERN_FIND_XREFS_TO      0xBDCC0022
 #define CMD_KERN_SCAN_AOB           0xBDCC0023
 #define CMD_KERN_TRAP_FATAL_HOOK    0xBDCC0024
+#define CMD_KERN_TRACE_ADD          0xBDCC0030
+#define CMD_KERN_TRACE_DEL          0xBDCC0031
+#define CMD_KERN_TRACE_LIST         0xBDCC0032
+#define CMD_KERN_TRACE_READ         0xBDCC0033
+#define CMD_KERN_TRACE_CLEAR        0xBDCC0034
 
 #define CMD_CONSOLE_REBOOT      0xBDDD0001
 #define CMD_CONSOLE_END         0xBDDD0002
@@ -558,6 +563,41 @@ struct cmd_kern_trap_fatal_response {
     uint64_t handler_addr;
 } __attribute__((packed));
 #define CMD_KERN_TRAP_FATAL_RESPONSE_SIZE 20
+
+#define CMD_KERN_TRACE_FLAG_DRY_RUN 1u
+
+struct cmd_kern_trace_add_packet {
+    uint64_t target_addr;
+    uint32_t flags;
+} __attribute__((packed));
+#define CMD_KERN_TRACE_ADD_PACKET_SIZE 12
+
+struct cmd_kern_trace_add_response {
+    uint32_t err_code;
+    uint32_t hook_id;
+    uint32_t stolen_len;
+    uint32_t reserved;
+    uint64_t tramp_addr;
+} __attribute__((packed));
+#define CMD_KERN_TRACE_ADD_RESPONSE_SIZE 24
+
+struct cmd_kern_trace_del_packet {
+    uint32_t hook_id;
+} __attribute__((packed));
+#define CMD_KERN_TRACE_DEL_PACKET_SIZE 4
+
+struct cmd_kern_trace_read_packet {
+    uint32_t max_events;
+} __attribute__((packed));
+#define CMD_KERN_TRACE_READ_PACKET_SIZE 4
+
+struct cmd_kern_trace_read_hdr {
+    uint32_t count;
+    uint32_t ring_capacity;
+    uint64_t write_seq;
+    uint64_t dropped;
+} __attribute__((packed));
+#define CMD_KERN_TRACE_READ_HDR_SIZE 24
 
 struct cmd_console_notify_packet {
     uint32_t messageType;

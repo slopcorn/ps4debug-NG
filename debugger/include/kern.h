@@ -20,6 +20,11 @@ int kern_extract_code_xrefs_handle(int fd, struct cmd_packet *packet);
 int kern_find_xrefs_to_handle(int fd, struct cmd_packet *packet);
 int kern_scan_aob_handle(int fd, struct cmd_packet *packet);
 int kern_trap_fatal_hook_handle(int fd, struct cmd_packet *packet);
+int kern_trace_add_handle(int fd, struct cmd_packet *packet);
+int kern_trace_del_handle(int fd, struct cmd_packet *packet);
+int kern_trace_list_handle(int fd, struct cmd_packet *packet);
+int kern_trace_read_handle(int fd, struct cmd_packet *packet);
+int kern_trace_clear_handle(int fd, struct cmd_packet *packet);
 
 int kern_handle(int fd, struct cmd_packet *packet);
 
