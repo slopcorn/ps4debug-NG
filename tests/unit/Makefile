@@ -10,7 +10,7 @@ ROOT	:=	$(abspath $(CURDIR)/../..)
 INCS	:=	-iquote $(ROOT)/debugger/include -iquote $(ROOT)
 CFLAGS	:=	-O2 -std=c11 -Wall -Wextra -Werror $(INCS)
 
-TESTS	:=	test_debug_port test_capability test_attach_wait test_attach_session test_kern_ptwalk test_kern_disasm_aob
+TESTS	:=	test_debug_port test_capability test_attach_wait test_attach_session test_kern_ptwalk test_kern_disasm_aob test_kern_trace
 
 .PHONY: all clean
 
@@ -37,6 +37,19 @@ zydis_host.o: $(ZYDIS_C) $(ZYDIS_H)
 test_kern_disasm_aob: test_kern_disasm_aob.c $(ROOT)/debugger/include/disasm_util.h $(ROOT)/debugger/include/aob_scan.h zydis_host.o
 	$(HOSTCC) $(CFLAGS) -I$(ROOT)/debugger/third_party/zydis -DZYAN_NO_LIBC -DNDEBUG -o $@ $< zydis_host.o
 
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S)-$(UNAME_M),Linux-x86_64)
+KTRACE_ASM_OBJ := ktrace_asm_host.o
+ktrace_asm_host.o: $(ROOT)/kdebugger/source/ktrace_asm.s
+	$(HOSTCC) -c -o $@ $<
+else
+KTRACE_ASM_OBJ :=
+endif
+
+test_kern_trace: test_kern_trace.c $(ROOT)/debugger/include/kern_trace_logic.h $(ROOT)/debugger/include/kern_trace_zydis.h zydis_host.o $(KTRACE_ASM_OBJ)
+	$(HOSTCC) $(CFLAGS) -pthread -I$(ROOT)/debugger/third_party/zydis -DZYAN_NO_LIBC -DNDEBUG -o $@ $< zydis_host.o $(KTRACE_ASM_OBJ)
+
 # Builds the real debug.c against the libPS4 headers, with a fake kernel.
 # The -Wno-* flags only cover warnings that debug.c and the SDK headers
 # already produce on the host.
@@ -49,4 +62,4 @@ test_attach_session: test_attach_session.c $(ROOT)/debugger/source/debug.c $(ROO
 	$(HOSTCC) $(SESSION_CFLAGS) -o $@ $<
 
 clean:
-	rm -f $(TESTS) zydis_host.o
+	rm -f $(TESTS) zydis_host.o ktrace_asm_host.o

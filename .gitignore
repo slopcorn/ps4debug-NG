@@ -29,3 +29,4 @@ tests/unit/test_attach_wait
 tests/unit/test_attach_session
 tests/unit/test_kern_ptwalk
 tests/unit/test_kern_disasm_aob
+tests/unit/test_kern_trace

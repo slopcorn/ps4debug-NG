@@ -14,7 +14,7 @@ citations. Nothing is summarized from external documentation.
 | Symbol              | Value                                | Source                     |
 |---------------------|--------------------------------------|----------------------------|
 | `PACKET_VERSION`    | `"1.3"`                              | protocol.h:12              |
-| `PACKET_BRANDING`   | `"ps4debug-NG by Pharaoh2k v1.3.4<NUL>1.3"` | protocol.h:14 (built from `version.h`; + capability level, see 2.1) |
+| `PACKET_BRANDING`   | `"ps4debug-NG by Pharaoh2k v1.3.4<NUL>1.4"` | protocol.h:14 (built from `version.h`; + capability level, see 2.1) |
 | `PACKET_MAGIC`      | `0xFFAABBCC`                         | protocol.h:14              |
 | `BROADCAST_MAGIC`   | `0xFFFFAAAA`                         | server.h:19                |
 
@@ -245,14 +245,15 @@ All five are handled inline in `cmd_handler` (server.c:52-71).
 - **Request body:** none.
 - **Response:** `uint32_t length`, then `length` bytes: the human branding string
   (`PACKET_BRANDING`, e.g. `"ps4debug-NG by Pharaoh2k v1.3.4"`), a single `NUL`, then a
-  **capability level** string (`"1.3"`), with no trailing NUL.
+  **capability level** string (`"1.4"`), with no trailing NUL.
 - **Capability level:** C-string clients read up to the first `NUL` and see only
   the unchanged brand; capability-aware clients read past the `NUL` to get the
   level and gate features on it. Capability `1.0` introduced `0xBDAACC04` bulk
   write; `1.1` guarantees content-verified process writes and truthful terminal
   status; `1.2` adds the optional `debug_port` field of `CMD_DEBUG_ATTACH`
   (custom interrupt-channel port, §1.9); `1.3` adds extended kernel-space
-  inspection/disassembly/AOB/trap_fatal commands (§2.4). Built from
+  inspection/disassembly/AOB/trap_fatal commands (§2.4); `1.4` adds
+  non-blocking kernel function entry tracing (`CMD_KERN_TRACE_*`, §2.4). Built from
   `PACKET_BRANDING "\0" PACKET_CAPABILITY_LEVEL` in `server.c`
   (`PACKET_CAPABILITY_LEVEL` lives in `capability.h`) - the literals are split
   so `\0` is a NUL byte, not an octal escape. The capability level is
@@ -829,6 +830,39 @@ pattern (like `CMD_DEBUG_SETREGS`).
   - `flags & 1`: install `hook_trap_fatal` at `hook_addr` (validated within `[kbase + 0x1000, kbase + 0x2000000)`), or at the verified built-in firmware offset if `hook_addr == 0`.
 - **Response:** `CMD_SUCCESS`, `struct cmd_kern_trap_fatal_response` (20 bytes, `{uint32_t installed; uint64_t active_addr; uint64_t handler_addr}`), or `CMD_ERROR`.
 
+#### `CMD_KERN_TRACE_ADD = 0xBDCC0030` (capability `1.4+`)
+Installs a non-blocking function entry trace hook on a 16-byte aligned kernel `.text` function using Zydis prologue validation, a 16 KiB RWX trampoline pool (`kmem_alloc`, 64 slots × 256 bytes), and an atomic `lock cmpxchg16b` 16-byte prologue patch.
+- **Request body:** `struct cmd_kern_trace_add_packet` (12 bytes, `{uint64_t target_addr; uint32_t flags}`).
+  - `flags == 0`: validate and install hook.
+  - `flags & 1` (`CMD_KERN_TRACE_FLAG_DRY_RUN`): validate prologue only without modifying kernel memory; always responds `CMD_SUCCESS` with `err_code` (`enum ktrace_err`) and `stolen_len`.
+- **Validation constraints:** `target_addr` must be 16-byte aligned inside `[kbase + 0x1000, kbase + 0x2000000)` and mapped; stolen prologue covering `>= 14` bytes (`<= 32` bytes) must not contain `RET`/`CALL`/`JMP`/`Jcc`/`INT`/`UD2`, RIP-relative operands, or local backward branches landing inside `(target_addr, target_addr + stolen_len)`.
+- **Response:** `CMD_SUCCESS`, `struct cmd_kern_trace_add_response` (24 bytes, `{uint32_t err_code; uint32_t hook_id; uint32_t stolen_len; uint32_t reserved; uint64_t tramp_addr}`), or `CMD_ERROR` on install failure.
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_TRACE_ADD, ...)` (`0x103` under syscall 262).
+
+#### `CMD_KERN_TRACE_DEL = 0xBDCC0031` (capability `1.4+`)
+Atomically restores the original 16 prologue bytes via `lock cmpxchg16b` and retires the trampoline slot (never freed; reused only after `in_flight == 0` and a grace cooldown).
+- **Request body (optional):** `struct cmd_kern_trace_del_packet` (4 bytes, `{uint32_t hook_id}`). `hook_id == 0` (or empty body) uninstalls all active trace hooks.
+- **Response:** `CMD_SUCCESS` or `CMD_ERROR`.
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_TRACE_DEL, ...)` (`0x104` under syscall 262).
+
+#### `CMD_KERN_TRACE_LIST = 0xBDCC0032` (capability `1.4+`)
+Enumerates all active and retired trace slots.
+- **Request body:** none.
+- **Response:** `CMD_SUCCESS`, `uint32_t count`, then `count × 40` bytes of `struct kern_trace_slot_info` (`{uint32_t hook_id, state, stolen_len, in_flight; uint64_t target_addr, tramp_addr, hit_count}`). `state`: `1` = ACTIVE, `2` = RETIRED.
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_TRACE_LIST, ...)` (`0x105` under syscall 262).
+
+#### `CMD_KERN_TRACE_READ = 0xBDCC0033` (capability `1.4+`)
+Reads up to `max_events` (capped at `512` per call) tear-free 128-byte trace events from the 4096-entry (512 KiB) lock-free MPSC ring buffer.
+- **Request body (optional):** `struct cmd_kern_trace_read_packet` (4 bytes, `{uint32_t max_events}`; default `64` if omitted).
+- **Response:** `CMD_SUCCESS`, `struct cmd_kern_trace_read_hdr` (24 bytes, `{uint32_t count; uint32_t ring_capacity; uint64_t write_seq; uint64_t dropped}`), then `count × 128` bytes of `struct ktrace_event` (`{uint64_t seq, tsc; uint32_t hook_id, tid, pid, flags; uint64_t target_addr, caller_rip, rdi, rsi, rdx, rcx, r8, r9, rax, rsp, rbp, seq_commit}`).
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_TRACE_READ, ...)` (`0x106` under syscall 262).
+
+#### `CMD_KERN_TRACE_CLEAR = 0xBDCC0034` (capability `1.4+`)
+Advances the ring buffer consumer cursor past all currently pending events and resets the `dropped` counter without disturbing active hooks.
+- **Request body:** none.
+- **Response:** `CMD_SUCCESS` or `CMD_ERROR`.
+- **Kernel path:** `sys_kern_cmd(SYS_KERN_CMD_TRACE_CLEAR, NULL)` (`0x107` under syscall 262).
+
 ---
 
 ### 2.5 Console commands (`0xBDDDxxxx`) - dispatched by `console_handle` (debug.c:121-140)
@@ -916,6 +950,14 @@ The `cmd` arg to `sys_console_cmd` selects one of:
 | `SYS_CONSOLE_CMD_REBOOT`      | 1  | `kern_reboot(0)` - hard reboot.                                                      |
 | `SYS_CONSOLE_CMD_PRINT`       | 2  | `printf("[ps4debug-ng] %s\n", data)` into kernel console (also used by `uprintf`).   |
 | `SYS_CONSOLE_CMD_JAILBREAK`   | 3  | Escalate calling process: `cr_uid=cr_ruid=cr_rgid=0`, clear prison (invoked once at payload startup, main.c:22). |
+| `SYS_KERN_CMD_VM_MAP`         | `0x100` | Walk `*kernel_map` into a temporary kernel buffer and copy entries to userland. |
+| `SYS_KERN_CMD_RDMSR`          | `0x101` | Execute `rdmsr` for the requested MSR index. |
+| `SYS_KERN_CMD_HOOK_TRAP_FATAL`| `0x102` | Query or install `hook_trap_fatal` at an explicit or verified built-in offset. |
+| `SYS_KERN_CMD_TRACE_ADD`      | `0x103` | Install a non-blocking function entry trace hook via RWX trampoline and `lock cmpxchg16b`. |
+| `SYS_KERN_CMD_TRACE_DEL`      | `0x104` | Atomically restore original prologue bytes and retire the trace slot (`0` = all). |
+| `SYS_KERN_CMD_TRACE_LIST`     | `0x105` | Snapshot active and retired trace slot metadata and hit counts. |
+| `SYS_KERN_CMD_TRACE_READ`     | `0x106` | Drain tear-free 128-byte trace events from the lock-free MPSC ring buffer. |
+| `SYS_KERN_CMD_TRACE_CLEAR`    | `0x107` | Advance the ring consumer cursor past pending events and reset `dropped`. |
 
 Note: `SYS_CONSOLE_CMD_JAILBREAK` is not reachable via the network protocol -
 it is called locally by the payload before the server is started. Hostile
@@ -999,6 +1041,11 @@ clients cannot invoke it directly.
 | `0xBDCC0022` | `CMD_KERN_FIND_XREFS_TO`         | `kern_find_xrefs_to_handle`     |       |
 | `0xBDCC0023` | `CMD_KERN_SCAN_AOB`              | `kern_scan_aob_handle`          |       |
 | `0xBDCC0024` | `CMD_KERN_TRAP_FATAL_HOOK`       | `kern_trap_fatal_hook_handle`   |       |
+| `0xBDCC0030` | `CMD_KERN_TRACE_ADD`             | `kern_trace_add_handle`         |       |
+| `0xBDCC0031` | `CMD_KERN_TRACE_DEL`             | `kern_trace_del_handle`         |       |
+| `0xBDCC0032` | `CMD_KERN_TRACE_LIST`            | `kern_trace_list_handle`        |       |
+| `0xBDCC0033` | `CMD_KERN_TRACE_READ`            | `kern_trace_read_handle`        |       |
+| `0xBDCC0034` | `CMD_KERN_TRACE_CLEAR`           | `kern_trace_clear_handle`       |       |
 | `0xBDDD0001` | `CMD_CONSOLE_REBOOT`             | `console_reboot_handle`         |       |
 | `0xBDDD0002` | `CMD_CONSOLE_END`                | inline (debug.c:133)            |       |
 | `0xBDDD0003` | `CMD_CONSOLE_PRINT`              | `console_print_handle`          |       |
