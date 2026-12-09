@@ -41,3 +41,7 @@ int sys_kern_rw(uint64_t address, void *data, uint64_t length, uint64_t write) {
 int sys_console_cmd(uint64_t cmd, void *data) {
     return syscall(PS4DEBUG_SYS_CONSOLE_CMD, cmd, data);
 }
+
+int sys_kern_cmd(uint64_t cmd, void *data) {
+    return syscall(PS4DEBUG_SYS_CONSOLE_CMD, cmd, data);
+}

@@ -402,7 +402,167 @@ int sys_kern_rw(struct thread *td, struct sys_kern_rw_args *uap) {
     return 0;
 }
 
+#define KERN_VM_MAP_MAX_ENTRIES 0x10000ULL
+#define KERN_TEXT_WINDOW_SIZE   0x2000000ULL
+
+static uint32_t g_trap_fatal_installed = 0;
+static uint64_t g_trap_fatal_site      = 0;
+
+static uint64_t trap_fatal_builtin_offset(uint16_t fw, uint64_t *prep_offset) {
+    if (prep_offset) {
+        *prep_offset = 0;
+    }
+    switch (fw) {
+        case 505:
+        case 507:
+            if (prep_offset) {
+                *prep_offset = 0x1718D8ULL;
+            }
+            return 0x1718DBULL;
+        case 671:
+        case 672:
+            return 0x2ED33AULL;
+        case 702:
+            return 0x13A4AEULL;
+        case 900:
+            return 0x2DF76CULL;
+        case 1100:
+            return 0x3C60FCULL;
+        case 1200:
+        case 1202:
+            return 0x14AAACULL;
+        default:
+            return 0;
+    }
+}
+
+static int install_trap_fatal_hook_site(uint64_t kbase, uint64_t site, uint64_t prep_site) {
+    if (!kbase || site < kbase + 0x1000ULL || site + 14ULL > kbase + KERN_TEXT_WINDOW_SIZE) {
+        return 1;
+    }
+    if (prep_site && (prep_site < kbase + 0x1000ULL || prep_site + 3ULL > site)) {
+        return 1;
+    }
+    if (g_trap_fatal_installed) {
+        return (g_trap_fatal_site == site) ? 0 : 1;
+    }
+
+    const uint8_t *p = (const uint8_t *)site;
+    if (p[0] == 0xFF && p[1] == 0x25 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x00) {
+        uint64_t existing_dest = *(const uint64_t *)(site + 6);
+        if (existing_dest == (uint64_t)hook_trap_fatal) {
+            g_trap_fatal_installed = 1;
+            g_trap_fatal_site = site;
+            return 0;
+        }
+        return 1;
+    }
+
+    uint64_t cr0 = read_cr0();
+    write_cr0(cr0 & ~X86_CR0_WP);
+    if (prep_site) {
+        // mov rdi, r12 (required on 5.05/5.07 so hook_trap_fatal receives trapframe* in rdi)
+        memcpy((void *)prep_site, "\x4C\x89\xE7", 3);
+    }
+    write_jmp(site, (uint64_t)hook_trap_fatal);
+    write_cr0(cr0);
+
+    g_trap_fatal_installed = 1;
+    g_trap_fatal_site = site;
+    return 0;
+}
+
+static int sys_kern_vm_map_handle(struct sys_kern_vm_map_args *args) {
+    if (!args || !kernel_map) {
+        return 1;
+    }
+
+    struct vm_map *map = *(struct vm_map **)kernel_map;
+    if (!map) {
+        return 1;
+    }
+
+    if (!args->maps) {
+        vm_map_lock_read(map);
+        args->num = (map->nentries > 0) ? (uint64_t)map->nentries : 0;
+        vm_map_unlock_read(map);
+        return 0;
+    }
+
+    uint64_t want = args->num;
+    if (want == 0) {
+        return 0;
+    }
+    if (want > KERN_VM_MAP_MAX_ENTRIES) {
+        want = KERN_VM_MAP_MAX_ENTRIES;
+    }
+
+    uint64_t bytes = want * sizeof(struct kern_vm_map_entry);
+    struct kern_vm_map_entry *kbuf = (struct kern_vm_map_entry *)malloc(bytes, M_TEMP, M_WAITOK | M_ZERO);
+    if (!kbuf) {
+        return 1;
+    }
+
+    uint64_t count = 0;
+    vm_map_lock_read(map);
+    struct vm_map_entry *entry = map->header.next;
+    while (count < want && entry && entry != &map->header) {
+        kbuf[count].start  = entry->start;
+        kbuf[count].end    = entry->end;
+        kbuf[count].offset = entry->offset;
+        kbuf[count].prot   = entry->prot & (entry->prot >> 8);
+        memcpy(kbuf[count].name, entry->name, sizeof(kbuf[count].name));
+        count++;
+        entry = entry->next;
+    }
+    vm_map_unlock_read(map);
+
+    if (count > 0) {
+        memcpy(args->maps, kbuf, count * sizeof(struct kern_vm_map_entry));
+    }
+    args->num = count;
+    free(kbuf, M_TEMP);
+    return 0;
+}
+
+static int sys_kern_rdmsr_handle(struct sys_kern_rdmsr_args *args) {
+    if (!args) {
+        return 1;
+    }
+    args->msr = read_msr(args->reg);
+    return 0;
+}
+
+static int sys_kern_trap_fatal_handle(struct sys_kern_trap_fatal_args *args) {
+    if (!args) {
+        return 1;
+    }
+
+    int r = 0;
+    if (args->flags & 1u) {
+        uint64_t kbase = get_kbase();
+        if (args->hook_addr != 0) {
+            r = install_trap_fatal_hook_site(kbase, args->hook_addr, 0);
+        } else {
+            uint64_t prep_off = 0;
+            uint64_t site_off = trap_fatal_builtin_offset(cachedFirmware, &prep_off);
+            if (!site_off) {
+                r = 1;
+            } else {
+                r = install_trap_fatal_hook_site(kbase, kbase + site_off,
+                                                 prep_off ? (kbase + prep_off) : 0);
+            }
+        }
+    }
+
+    args->installed    = g_trap_fatal_installed;
+    args->active_addr  = g_trap_fatal_site;
+    args->handler_addr = (uint64_t)hook_trap_fatal;
+    return r;
+}
+
 int sys_console_cmd(struct thread *td, struct sys_console_cmd_args *uap) {
+    int r = 0;
     switch(uap->cmd) {
         case SYS_CONSOLE_CMD_REBOOT:
             kern_reboot(0);
@@ -415,11 +575,11 @@ int sys_console_cmd(struct thread *td, struct sys_console_cmd_args *uap) {
         case SYS_CONSOLE_CMD_JAILBREAK: {
             struct ucred* cred;
             struct filedesc* fd;
-            struct thread *td;
+            struct thread *curtd;
 
-            td = curthread();
-            fd = td->td_proc->p_fd;
-            cred = td->td_proc->p_ucred;
+            curtd = curthread();
+            fd = curtd->td_proc->p_fd;
+            cred = curtd->td_proc->p_ucred;
 
             cred->cr_uid = 0;
             cred->cr_ruid = 0;
@@ -429,21 +589,36 @@ int sys_console_cmd(struct thread *td, struct sys_console_cmd_args *uap) {
             fd->fd_rdir = fd->fd_jdir = *rootvnode;
             break;
         }
+        case SYS_KERN_CMD_VM_MAP:
+            r = sys_kern_vm_map_handle((struct sys_kern_vm_map_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_RDMSR:
+            r = sys_kern_rdmsr_handle((struct sys_kern_rdmsr_args *)uap->data);
+            break;
+        case SYS_KERN_CMD_HOOK_TRAP_FATAL:
+            r = sys_kern_trap_fatal_handle((struct sys_kern_trap_fatal_args *)uap->data);
+            break;
+        default:
+            r = 1;
+            break;
     }
 
-    td->td_retval[0] = 0;
-    return 0;
+    td->td_retval[0] = r;
+    return r;
 }
 
 void hook_trap_fatal(struct trapframe *tf) {
+    printf("#\n# [ps4debug-ng] fatal trap %u err=0x%llX cr2=0x%llX cs=0x%X rflags=0x%llX\n",
+           tf->tf_trapno, tf->tf_err, tf->tf_addr, (unsigned)tf->tf_cs, tf->tf_rflags);
 
-    const char regnames[15][8] = { "rdi", "rsi", "rdx", "rcx", "r8", "r9", "rax", "rbx", "rbp", "r10", "r11", "r12", "r13", "r14", "r15" };
+    printf("# registers:\n");
+    const char regnames[15][8] = { "rdi", "rsi", "rdx", "rcx", "r8 ", "r9 ", "rax", "rbx", "rbp", "r10", "r11", "r12", "r13", "r14", "r15" };
     for(int i = 0; i < 15; i++) {
         uint64_t rv = *(uint64_t *)((uint64_t)tf + (sizeof(uint64_t) * i));
-        printf("    %s %llX %i\n", regnames[i], rv, rv);
+        printf("#    %s 0x%llX\n", regnames[i], rv);
     }
-    printf("    rip %llX %i\n", tf->tf_rip, tf->tf_rip);
-    printf("    rsp %llX %i\n", tf->tf_rsp, tf->tf_rsp);
+    printf("#    rip 0x%llX\n", tf->tf_rip);
+    printf("#    rsp 0x%llX\n", tf->tf_rsp);
 
     uint64_t sp = 0;
     if ((tf->tf_rsp & 3) == 3) {
@@ -453,15 +628,16 @@ void hook_trap_fatal(struct trapframe *tf) {
     }
 
     uint64_t kernbase = get_kbase();
-    printf("kernelbase: 0x%llX\n", kernbase);
-    uint64_t backlog = 128;
-    printf("stack backtrace (0x%llX):\n", sp);
+    printf("#\n# kernelbase: 0x%llX\n#\n", kernbase);
+    uint64_t backlog = 256;
+    printf("# backtrace (0x%llX):\n", sp);
     for (int i = 0; i < backlog; i++) {
         uint64_t sv = *(uint64_t *)((sp - (backlog * sizeof(uint64_t))) + (i * sizeof(uint64_t)));
-        if (sv > kernbase) {
-            printf("    %i <kernbase>+0x%llX\n", i, sv - kernbase);
+        if (sv > kernbase && sv < kernbase + KERN_TEXT_WINDOW_SIZE) {
+            printf("#    %i <kernbase> + 0x%llX\n", i, sv - kernbase);
         }
     }
+    printf("#\n");
 
     kern_reboot(4);
 }
@@ -487,6 +663,15 @@ int install_hooks() {
     install_syscall(PS4DEBUG_SYS_CONSOLE_CMD, sys_console_cmd);
 
     cpu_enable_wp();
+
+    // Auto-install hook_trap_fatal only on firmware versions with verified offsets.
+    uint64_t kbase = get_kbase();
+    uint64_t prep_off = 0;
+    uint64_t site_off = trap_fatal_builtin_offset(cachedFirmware, &prep_off);
+    if (site_off) {
+        (void)install_trap_fatal_hook_site(kbase, kbase + site_off,
+                                           prep_off ? (kbase + prep_off) : 0);
+    }
 
     return 0;
 }

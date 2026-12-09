@@ -113,6 +113,37 @@ int sys_kern_rw(struct thread *td, struct sys_kern_rw_args *uap);
 #define SYS_CONSOLE_CMD_REBOOT       1
 #define SYS_CONSOLE_CMD_PRINT        2
 #define SYS_CONSOLE_CMD_JAILBREAK    3
+
+#define SYS_KERN_CMD_VM_MAP          0x100
+#define SYS_KERN_CMD_RDMSR           0x101
+#define SYS_KERN_CMD_HOOK_TRAP_FATAL 0x102
+
+struct kern_vm_map_entry {
+    char name[32];
+    uint64_t start;
+    uint64_t end;
+    uint64_t offset;
+    uint16_t prot;
+} __attribute__((packed));
+
+struct sys_kern_vm_map_args {
+    struct kern_vm_map_entry *maps;
+    uint64_t num;
+} __attribute__((packed));
+
+struct sys_kern_rdmsr_args {
+    uint32_t reg;
+    uint64_t msr;
+} __attribute__((packed));
+
+struct sys_kern_trap_fatal_args {
+    uint64_t hook_addr;
+    uint32_t flags;
+    uint32_t installed;
+    uint64_t active_addr;
+    uint64_t handler_addr;
+} __attribute__((packed));
+
 struct sys_console_cmd_args {
     uint64_t cmd;
     void *data;
