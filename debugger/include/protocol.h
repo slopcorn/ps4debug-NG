@@ -68,9 +68,19 @@
 
 #define CMD_DEBUG_PROCESS_STOP      0xBDBB0500
 
-#define CMD_KERN_BASE           0xBDCC0001
-#define CMD_KERN_READ           0xBDCC0002
-#define CMD_KERN_WRITE          0xBDCC0003
+#define CMD_KERN_BASE               0xBDCC0001
+#define CMD_KERN_READ               0xBDCC0002
+#define CMD_KERN_WRITE              0xBDCC0003
+#define CMD_KERN_VM_MAP             0xBDCC0004
+#define CMD_KERN_RDMSR              0xBDCC0005
+#define CMD_KERN_PHYS_READ          0xBDCC0006
+#define CMD_KERN_PHYS_WRITE         0xBDCC0007
+#define CMD_KERN_VTOP               0xBDCC0008
+#define CMD_KERN_DISASM_REGION      0xBDCC0020
+#define CMD_KERN_EXTRACT_CODE_XREFS 0xBDCC0021
+#define CMD_KERN_FIND_XREFS_TO      0xBDCC0022
+#define CMD_KERN_SCAN_AOB           0xBDCC0023
+#define CMD_KERN_TRAP_FATAL_HOOK    0xBDCC0024
 
 #define CMD_CONSOLE_REBOOT      0xBDDD0001
 #define CMD_CONSOLE_END         0xBDDD0002
@@ -482,6 +492,72 @@ struct cmd_kern_write_packet {
     uint32_t length;
 } __attribute__((packed));
 #define CMD_KERN_WRITE_PACKET_SIZE 12
+
+struct cmd_kern_rdmsr_packet {
+    uint32_t reg;
+} __attribute__((packed));
+#define CMD_KERN_RDMSR_PACKET_SIZE 4
+
+struct cmd_kern_phys_read_packet {
+    uint64_t address;
+    uint32_t length;
+} __attribute__((packed));
+#define CMD_KERN_PHYS_READ_PACKET_SIZE 12
+
+struct cmd_kern_phys_write_packet {
+    uint64_t address;
+    uint32_t length;
+} __attribute__((packed));
+#define CMD_KERN_PHYS_WRITE_PACKET_SIZE 12
+
+struct cmd_kern_vtop_packet {
+    uint32_t pid;
+    uint64_t address;
+} __attribute__((packed));
+#define CMD_KERN_VTOP_PACKET_SIZE 12
+
+struct cmd_kern_vtop_response {
+    uint64_t phys_address;
+    uint64_t page_size;
+    uint64_t pte;
+} __attribute__((packed));
+#define CMD_KERN_VTOP_RESPONSE_SIZE 24
+
+struct cmd_kern_disasm_packet {
+    uint64_t address;
+    uint32_t length;
+    uint32_t max_entries;
+} __attribute__((packed));
+#define CMD_KERN_DISASM_PACKET_SIZE 16
+
+struct cmd_kern_xrefs_to_packet {
+    uint64_t scan_address;
+    uint32_t scan_length;
+    uint64_t target_address;
+} __attribute__((packed));
+#define CMD_KERN_XREFS_TO_PACKET_SIZE 20
+
+struct cmd_kern_scan_aob_packet {
+    uint64_t address;
+    uint32_t length;
+    uint8_t  max_matches;    // 1-based target occurrence index (matches CMD_PROC_SCAN_AOB)
+    uint8_t  stop_flag;      // 1 = require uniqueness (return 0 if > max_matches hits)
+    uint32_t pattern_length;
+} __attribute__((packed));
+#define CMD_KERN_SCAN_AOB_PACKET_SIZE 18
+
+struct cmd_kern_trap_fatal_packet {
+    uint64_t hook_addr;
+    uint32_t flags;
+} __attribute__((packed));
+#define CMD_KERN_TRAP_FATAL_PACKET_SIZE 12
+
+struct cmd_kern_trap_fatal_response {
+    uint32_t installed;
+    uint64_t active_addr;
+    uint64_t handler_addr;
+} __attribute__((packed));
+#define CMD_KERN_TRAP_FATAL_RESPONSE_SIZE 20
 
 struct cmd_console_notify_packet {
     uint32_t messageType;

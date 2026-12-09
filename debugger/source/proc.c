@@ -3,11 +3,10 @@
 #include "proc.h"
 
 #include "Zydis.h"
+#include "disasm_util.h"
 #include "aob_scan.h"
 #include "proc_ptwalk.h"
 #include "scan_alias.h"
-
-#define DISASM_READ_CHUNK  0x10000
 
 static void disasm_fill_entry(struct disasm_instr_entry *out,
                               uint64_t addr,
@@ -47,52 +46,21 @@ static void disasm_fill_entry(struct disasm_instr_entry *out,
     }
 }
 
-typedef void (*disasm_emit_fn)(uint64_t addr,
-                               const ZydisDecodedInstruction *insn,
-                               const ZydisDecodedOperand *operands,
-                               void *ctx);
+static int proc_disasm_read_cb(void *read_ctx, uint64_t addr, void *buf, uint32_t len) {
+    uint32_t pid = *(const uint32_t *)read_ctx;
+    sys_proc_rw(pid, addr, buf, len, 0);
+    return 0;
+}
 
 static uint64_t disasm_iterate(uint32_t pid, uint64_t start, uint64_t length,
                                uint64_t max_instrs, disasm_emit_fn emit, void *ctx) {
-    void *chunk = net_alloc_buffer(DISASM_READ_CHUNK);
+    uint8_t *chunk = (uint8_t *)net_alloc_buffer(DISASM_READ_CHUNK);
     if (!chunk) return 0;
 
-    ZydisDecoder decoder;
-    ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-
-    ZydisDecodedInstruction insn;
-    ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT];
-
-    uint64_t emitted  = 0;
-    uint64_t off      = 0;
-
-    while (off < length && emitted < max_instrs) {
-        uint64_t remaining = length - off;
-        uint32_t read_len  = remaining > DISASM_READ_CHUNK ? DISASM_READ_CHUNK : (uint32_t)remaining;
-
-        sys_proc_rw(pid, start + off, chunk, read_len, 0);
-
-        uint32_t pos = 0;
-        while (pos < read_len && emitted < max_instrs) {
-            uint32_t avail = read_len - pos;
-            ZyanStatus r = ZydisDecoderDecodeFull(&decoder,
-                                                   (uint8_t *)chunk + pos, avail,
-                                                   &insn, operands);
-            if (!ZYAN_SUCCESS(r)) {
-
-                pos++;
-                continue;
-            }
-            emit(start + off + pos, &insn, operands, ctx);
-            emitted++;
-            pos += insn.length;
-
-            if (pos + ZYDIS_MAX_INSTRUCTION_LENGTH > read_len && remaining > read_len) {
-                break;
-            }
-        }
-        off += (pos > 0 ? pos : 1);
-    }
+    uint64_t emitted = disasm_iterate_buf(start, length, max_instrs,
+                                          chunk, DISASM_READ_CHUNK,
+                                          proc_disasm_read_cb, &pid,
+                                          emit, ctx);
 
     free(chunk);
     return emitted;

@@ -3,6 +3,7 @@
 #include <ps4.h>
 #include "kdbg.h"
 #include "proc_ptwalk.h"
+#include "kern_ptwalk_logic.h"
 #include <stdint.h>
 
 #define PROC_VMSPACE   0x168
@@ -16,7 +17,7 @@
 #define PTE_PCD         0x10ULL
 #define PHYS_MASK       0x000FFFFFFFFFF000ULL
 #define PHYS_BOUND      0x1000000000ULL
-#define SAFE_TABLE_BOUND 0x100000000ULL
+#define SAFE_TABLE_BOUND 0x400000000ULL
 
 #define CANON_KERN      0x1FFFFULL
 
@@ -26,9 +27,15 @@ static inline int is_kptr(uint64_t v) { return (v >> 48) == 0xFFFFu; }
 static inline void kr(uint64_t a, void *b, uint64_t n)        { sys_kern_rw(a, b, n, 0); }
 static inline uint64_t kr64(uint64_t a) { uint64_t v = 0; kr(a, &v, 8); return v; }
 
-static int      g_state = 0;
-static uint64_t g_dmap  = 0;
+static int      g_state   = 0;
+static uint64_t g_dmap    = 0;
+static uint64_t g_our_cr3 = 0;
 static volatile uint64_t g_gt = 0x5E7C0DE5E7C0DE71ULL;
+
+static uint64_t ptw_read64_cb(void *ctx, uint64_t kaddr) {
+    (void)ctx;
+    return kr64(kaddr);
+}
 
 static uint64_t pid_cr3(uint32_t pid) {
     uint64_t kproc = kern_get_proc((int)pid);
@@ -92,7 +99,7 @@ int ptw_discover(void) {
             uint64_t pml4 = kr64(vmspace + VMSPACE_PML4);
             if (is_kptr(pml4) && !(pml4 & 0xFFF)) {
                 uint64_t dmap = (pml4 - cr3) & 0xFFFFFFFFFFFFFFFFULL;
-                if (dmap_validates(dmap, cr3, gt_va, gt_val)) { g_dmap = dmap; result = 1; }
+                if (dmap_validates(dmap, cr3, gt_va, gt_val)) { g_dmap = dmap; g_our_cr3 = cr3; result = 1; }
             }
 
             if (result != 1) {
@@ -103,7 +110,7 @@ int ptw_discover(void) {
                     if (!is_kptr(P) || (P & 0xFFF)) continue;
                     uint64_t dmap = (P - cr3) & 0xFFFFFFFFFFFFFFFFULL;
                     if ((dmap >> 47) != CANON_KERN || (dmap & 0xFFFFFFFFULL)) continue;
-                    if (dmap_validates(dmap, cr3, gt_va, gt_val)) { g_dmap = dmap; result = 1; break; }
+                    if (dmap_validates(dmap, cr3, gt_va, gt_val)) { g_dmap = dmap; g_our_cr3 = cr3; result = 1; break; }
                 }
             }
         }
@@ -196,4 +203,25 @@ int proc_ptwalk_probe(uint32_t pid, uint64_t va, uint64_t *out_phys,
     if (out_pagesize) *out_pagesize = page_size;
     if (out_pte)      *out_pte      = e;
     return 0;
+}
+
+int kern_ptwalk_probe(uint64_t va, uint64_t *out_phys,
+                      int *out_level, uint64_t *out_pagesize, uint64_t *out_pte) {
+    if (!kptw_is_canonical_kern(va)) return 1;
+    if (ptw_discover() != 1 || !g_our_cr3) return 1;
+    return kptw_probe_va(ptw_read64_cb, NULL, g_dmap, g_our_cr3, va,
+                         out_phys, out_level, out_pagesize, out_pte);
+}
+
+int kern_ptwalk_check_range(uint64_t va, uint64_t len) {
+    if (kptw_check_canonical_kern_range(va, len) != 0) return 1;
+    if (len == 0) return 0;
+    if (ptw_discover() != 1 || !g_our_cr3) return -1;
+    return kptw_check_kern_range(ptw_read64_cb, NULL, g_dmap, g_our_cr3, va, len);
+}
+
+int kern_ptwalk_phys_to_dmap(uint64_t phys, uint64_t len, uint64_t *out_kva) {
+    if (ptw_discover() != 1 || !g_our_cr3) return 1;
+    return kptw_phys_to_dmap_range(ptw_read64_cb, NULL, g_dmap, g_our_cr3,
+                                   phys, len, out_kva);
 }

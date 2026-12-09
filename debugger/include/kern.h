@@ -10,6 +10,16 @@
 int kern_base_handle(int fd, struct cmd_packet *packet);
 int kern_read_handle(int fd, struct cmd_packet *packet);
 int kern_write_handle(int fd, struct cmd_packet *packet);
+int kern_vm_map_handle(int fd, struct cmd_packet *packet);
+int kern_rdmsr_handle(int fd, struct cmd_packet *packet);
+int kern_phys_read_handle(int fd, struct cmd_packet *packet);
+int kern_phys_write_handle(int fd, struct cmd_packet *packet);
+int kern_vtop_handle(int fd, struct cmd_packet *packet);
+int kern_disasm_region_handle(int fd, struct cmd_packet *packet);
+int kern_extract_code_xrefs_handle(int fd, struct cmd_packet *packet);
+int kern_find_xrefs_to_handle(int fd, struct cmd_packet *packet);
+int kern_scan_aob_handle(int fd, struct cmd_packet *packet);
+int kern_trap_fatal_hook_handle(int fd, struct cmd_packet *packet);
 
 int kern_handle(int fd, struct cmd_packet *packet);
 
